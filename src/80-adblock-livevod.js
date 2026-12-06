@@ -137,16 +137,16 @@
         });
     }
 
-    // Proxys coupés (aligné sur ExoPlayerService.kt d'XtraPlus) :
+    // Proxys coupés (aligné sur le userscript VAFT : ForceAccessTokenPlayerType = 'popout') :
     // - les jetons de la petite fenêtre picture-by-picture au-dessus du tchat sont annulés ;
-    // - en mode Swap+, le jeton principal "site" est demandé en "embed" (repli auto sur "site") ;
-    // - en mode Swap normal, le jeton principal "site" est demandé en "popout" (moins de pubs
-    //   que "site" tout en gardant le 2K/4K HEVC natif, avec repli auto sur "site" si refusé).
+    // - en mode Swap+ comme en Swap normal, le jeton principal "site" est demandé en "popout"
+    //   (évite les pubs de début 15 s forcées par "embed" tout en gardant le 1080p/2K/4K natif,
+    //   avec repli auto sur "site" si refusé).
     function spRewriteTokenBody(body, metaOut) {
         if (body.indexOf('PlaybackAccessToken') < 0) {
             return body;
         }
-        var targetPrimaryType = swapPlusOn() ? 'embed' : (classicSwapOn() ? 'popout' : null);
+        var targetPrimaryType = (swapPlusOn() || classicSwapOn()) ? 'popout' : null;
         if (!targetPrimaryType && body.indexOf('picture-by-picture') < 0) {
             return body;
         }
@@ -1663,18 +1663,21 @@
     }
 
     function spAnswerGql(data) {
-        var anonHeaders = typeof spBuildAutoplayGqlHeaders === 'function'
-            ? spBuildAutoplayGqlHeaders(false)
-            : {
-                'Client-ID': SP_CLIENT_ID,
-                'X-Device-Id': 'anon' + Math.random().toString(36).slice(2, 18) + Math.random().toString(36).slice(2, 18),
-                'Content-Type': 'application/json'
-            };
+        var useVaftSession = Boolean(data && data.vaftSession && typeof spBuildAuthenticatedFallbackGqlHeaders === 'function');
+        var reqHeaders = useVaftSession
+            ? spBuildAuthenticatedFallbackGqlHeaders()
+            : (typeof spBuildAutoplayGqlHeaders === 'function'
+                ? spBuildAutoplayGqlHeaders(false)
+                : {
+                    'Client-ID': SP_CLIENT_ID,
+                    'X-Device-Id': 'anon' + Math.random().toString(36).slice(2, 18) + Math.random().toString(36).slice(2, 18),
+                    'Content-Type': 'application/json'
+                });
         spNativeFetch('https://gql.twitch.tv/gql', {
             method: 'POST',
-            credentials: 'omit',
+            credentials: useVaftSession ? 'same-origin' : 'omit',
             body: data.body,
-            headers: anonHeaders
+            headers: reqHeaders
         })
             .then(function (response) {
                 return response.text().then(function (text) {
@@ -2930,11 +2933,36 @@
                             if (settled || pendingCount > 0) return;
                             if (bestClean) {
                                 finishWith(bestClean);
+                            } else if (bestTainted && spHeaders && spHeaders.Authorization) {
+                                // Secours façon VAFT officiel : uniquement si la chaîne est bien en live
+                                // (au moins un flux anonyme trouvé mais avec pub — jamais sur une chaîne 404 hors ligne).
+                                // Sonde popout → embed → autoplay avec les en-têtes complets de la session navigateur.
+                                var vaftFallbackIndices = [4, 2, 0];
+                                (function tryVaftAuth(pos) {
+                                    if (settled) return;
+                                    if (pos >= vaftFallbackIndices.length) {
+                                        if (bestTainted) {
+                                            bestTainted.stripAdsFallback = true;
+                                            finishWith(bestTainted);
+                                        } else {
+                                            finishWith(null);
+                                        }
+                                        return;
+                                    }
+                                    spProbeSwapCandidate(ch, vaftFallbackIndices[pos], true, true, false)
+                                        .then(function (authEntry) {
+                                            if (settled) return;
+                                            if (authEntry && !authEntry.hasAds) {
+                                                finishWith(authEntry);
+                                            } else {
+                                                tryVaftAuth(pos + 1);
+                                            }
+                                        })
+                                        .catch(function () { tryVaftAuth(pos + 1); });
+                                })(0);
                             } else if (bestTainted) {
                                 bestTainted.stripAdsFallback = true;
                                 finishWith(bestTainted);
-                            } else if (spHeaders && spHeaders.Authorization) {
-                                spProbeSwapCandidate(ch, 0, false, true, false).then(finishWith, function () { finishWith(null); });
                             } else {
                                 finishWith(null);
                             }
@@ -2959,6 +2987,11 @@
                 if (spAutoplayPending[ch] === p) {
                     delete spAutoplayPending[ch];
                 }
+                if (res) {
+                    delete spAutoplayMissCooldown[ch];
+                } else if (!forceFresh && !(spAd && spAd.active)) {
+                    spAutoplayMissCooldown[ch] = Date.now() + 45000;
+                }
                 return res;
             });
         if (startIdx === 0 && !forceFresh) {
@@ -2967,14 +3000,26 @@
         return p;
     }
 
+    var spAutoplayMissCooldown = Object.create(null);
+
     function spWarmAutoplayForChannel(channel) {
         if (scriptIsOff() || isDashboardOnlyTab || !channel || !vaftPlaybackOn()) {
             return;
         }
+        if (
+            (typeof isChannelSubTabPath === 'function' && isChannelSubTabPath()) ||
+            (typeof isOfflineChannelPage === 'function' && isOfflineChannelPage())
+        ) {
+            return;
+        }
         var ch = String(channel).trim().toLowerCase();
         if (!ch) return;
+        var nowWarm = Date.now();
+        if (spAutoplayMissCooldown[ch] && nowWarm < spAutoplayMissCooldown[ch]) {
+            return;
+        }
         var cached = spAutoplayCache[ch];
-        if (cached && (Date.now() - cached.fetchedAt) < (SP_AUTOPLAY_CACHE_TTL_MS - 90000)) {
+        if (cached && (nowWarm - cached.fetchedAt) < (SP_AUTOPLAY_CACHE_TTL_MS - 90000)) {
             return;
         }
         spFetchAutoplayStreamInfo(ch, false);

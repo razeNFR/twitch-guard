@@ -6379,19 +6379,30 @@
     }
 
     function stopSidebarAdFreeStream() {
+        var hadHls = false;
         if (bttvSidebarHls) {
+            hadHls = true;
             try { bttvSidebarHls.destroy(); } catch (e) {}
             bttvSidebarHls = null;
         }
         if (bttvSidebarCard) {
             var vid = bttvSidebarCard.querySelector('video');
             if (vid) {
-                vid.style.opacity = '0';
-                try {
-                    vid.pause();
-                    vid.removeAttribute('src');
-                    vid.load();
-                } catch (e) {}
+                if (vid.style.opacity !== '0') {
+                    vid.style.opacity = '0';
+                }
+                var hasMedia = hadHls ||
+                    vid.hasAttribute('src') ||
+                    Boolean(vid.currentSrc) ||
+                    !vid.paused ||
+                    vid.readyState > 0;
+                if (hasMedia) {
+                    try {
+                        vid.pause();
+                        vid.removeAttribute('src');
+                        vid.load();
+                    } catch (e) {}
+                }
             }
         }
     }
@@ -6612,6 +6623,10 @@
     }
 
     function hideSidebarLivePreview() {
+        var cardVisible = Boolean(bttvSidebarCard && bttvSidebarCard.style.display !== 'none');
+        if (!bttvSidebarHoverLogin && !bttvSidebarIframeTimer && !bttvSidebarHls && !cardVisible) {
+            return;
+        }
         bttvSidebarHoverSeq++;
         bttvSidebarHoverLogin = '';
         if (bttvSidebarIframeTimer) {
@@ -6619,7 +6634,7 @@
             bttvSidebarIframeTimer = null;
         }
         stopSidebarAdFreeStream();
-        if (bttvSidebarCard && bttvSidebarCard.style.display !== 'none') {
+        if (cardVisible && bttvSidebarCard) {
             bttvSidebarCard.style.display = 'none';
         }
     }
@@ -7696,7 +7711,9 @@
                     }
                 }
             }
-            hideSidebarLivePreview();
+            if (bttvSidebarHoverLogin || bttvSidebarIframeTimer || bttvSidebarHls || (bttvSidebarCard && bttvSidebarCard.style.display !== 'none')) {
+                hideSidebarLivePreview();
+            }
         }, true);
 
         var clearFloatingHoverCards = function () {
@@ -10439,22 +10456,21 @@
         }
 
         var joined = linkSelectors.join(', ');
+        // Règles anti-flash légères uniquement sur les cartes feuilles :
+        // ne JAMAIS utiliser de :has() imbriqués sur .tw-tower / ScTower / article
+        // (sur Firefox, le survol d'une miniature animée dans /<chaîne>/videos force
+        // le recalcul O(N²) de toute la grille et fige l'onglet). Le masquage des
+        // cellules de grille et le plafonnement de largeur sont déjà gérés en O(1)
+        // par sweepBlockedCategories() via .tp9-blocked-category-hidden et
+        // .tp9-row-capped-cards / .tp9-grid-capped-cards.
         bttvBlockedCatStyleEl.textContent =
-            'body.tp9-hide-categories .tw-tower > div:not(:has(.tw-tower)):not(:has(.video-player)):has(' + joined + '),' +
-            'body.tp9-hide-categories [class*="ScTower"] > div:not(:has([class*="ScTower"])):not(:has(.video-player)):has(' + joined + '),' +
-            'body.tp9-hide-categories .shelf-card__impression-wrapper:not(:has(.video-player)):has(' + joined + '),' +
-            'body.tp9-hide-categories [data-test-selector="shelf-card-selector"]:not(:has(.video-player)):has(' + joined + '),' +
             'body.tp9-hide-categories [data-a-target="search-result-live-channel"]:has(' + joined + '),' +
             'body.tp9-hide-categories [data-a-target="search-result-category"]:has(' + joined + '),' +
-            'body.tp9-hide-categories [class*="box-art-card"]:not(:has(.video-player)):has(' + joined + '),' +
-            'body.tp9-hide-categories [data-a-target*="box-art-card"]:not(:has(.video-player)):has(' + joined + '),' +
-            'body.tp9-hide-categories article:not(:has(article)):not(:has(.video-player)):has(' + joined + ') {' +
+            'body.tp9-hide-categories .shelf-card__impression-wrapper:has(' + joined + '),' +
+            'body.tp9-hide-categories [data-test-selector="shelf-card-selector"]:has(' + joined + '),' +
+            'body.tp9-hide-categories [class*="box-art-card"]:has(' + joined + '),' +
+            'body.tp9-hide-categories [data-a-target*="box-art-card"]:has(' + joined + ') {' +
                 'display: none !important;' +
-            '}' +
-            'body.tp9-hide-categories .tw-tower:not(:has(.tw-tower)):not(:has(h2)):not(:has(h3)):not(:has([role="heading"])):has(> div:not(:has(.video-player)):has(' + joined + ')) > div:not(.tw-tower__placeholder):not([class*="ScTowerPlaceholder"]),' +
-            'body.tp9-hide-categories [class*="ScTower"]:not(:has([class*="ScTower"])):not(:has(h2)):not(:has(h3)):not(:has([role="heading"])):has(> div:not(:has(.video-player)):has(' + joined + ')) > div:not(.tw-tower__placeholder):not([class*="ScTowerPlaceholder"]) {' +
-                'flex-grow: 0 !important;' +
-                'max-width: var(--tp9-card-slot-w, 380px) !important;' +
             '}';
     }
 
@@ -11013,26 +11029,43 @@
     function syncMainShelvesAndCardRowWidths(mainEl) {
         if (!mainEl || !mainEl.querySelectorAll) return;
 
+        var onChannelSubTab = typeof isChannelSubTabPath === 'function' && isChannelSubTabPath();
+
         // A. Réévalue les étagères précédemment masquées : si une carte visible non bloquée y est apparue, on la réaffiche
-        var prevShelves = mainEl.querySelectorAll('.tp9-blocked-shelf-hidden');
-        for (var ps = 0; ps < prevShelves.length; ps++) {
-            prevShelves[ps].classList.remove('tp9-blocked-shelf-hidden');
+        if (bttvHadBlockedCatMarks) {
+            var prevShelves = mainEl.querySelectorAll('.tp9-blocked-shelf-hidden');
+            for (var ps = 0; ps < prevShelves.length; ps++) {
+                prevShelves[ps].classList.remove('tp9-blocked-shelf-hidden');
+            }
+        }
+
+        var hiddenCards = mainEl.querySelectorAll('.tp9-blocked-category-hidden');
+        if (onChannelSubTab && hiddenCards.length === 0) {
+            if (bttvHadBlockedCatMarks) {
+                var prevCappedSub = mainEl.querySelectorAll('.tp9-row-capped-cards, .tp9-grid-capped-cards');
+                for (var prs = 0; prs < prevCappedSub.length; prs++) {
+                    clearRowCardCapStyle(prevCappedSub[prs]);
+                }
+            }
+            return;
         }
 
         // B. Détecte les étagères thématiques dédiées à une catégorie masquée (ex: « GTA6 » + « Afficher tout > »)
-        var shelfHeadings = mainEl.querySelectorAll('h2, h3');
-        for (var sh = 0; sh < shelfHeadings.length; sh++) {
-            var hd = shelfHeadings[sh];
-            if (!hd || (hd.closest && hd.closest('article, [class*="preview-card"], [data-a-target*="preview-card"], .tp9-blocked-category-hidden, .tp9-blocked-shelf-hidden'))) {
-                continue;
-            }
-            var hdLink = hd.querySelector ? hd.querySelector('a[href*="/directory/category/"], a[href*="/directory/game/"]') : null;
-            var hdSlug = hdLink ? extractCategorySlugFromHref(hdLink.getAttribute('href') || '') : '';
-            var hdCleanTxt = (hd.textContent || '').replace(/\b(afficher\s+tout|voir\s+tout|show\s+all|see\s+all)\b/gi, '').trim();
-            if (isCategoryBlocked(hdCleanTxt, hdSlug)) {
-                // Masque aussi les cartes éventuellement rattachées à cette étagère dédiée si elles n'avaient pas encore de lien catégorie
-                if (!containerHasVisibleCategoryCards(hd.parentElement || hd)) {
-                    hideEmptyCategoryShelf(hd, mainEl);
+        if (!onChannelSubTab) {
+            var shelfHeadings = mainEl.querySelectorAll('h2, h3');
+            for (var sh = 0; sh < shelfHeadings.length; sh++) {
+                var hd = shelfHeadings[sh];
+                if (!hd || (hd.closest && hd.closest('article, [class*="preview-card"], [data-a-target*="preview-card"], .tp9-blocked-category-hidden, .tp9-blocked-shelf-hidden'))) {
+                    continue;
+                }
+                var hdLink = hd.querySelector ? hd.querySelector('a[href*="/directory/category/"], a[href*="/directory/game/"]') : null;
+                var hdSlug = hdLink ? extractCategorySlugFromHref(hdLink.getAttribute('href') || '') : '';
+                var hdCleanTxt = (hd.textContent || '').replace(/\b(afficher\s+tout|voir\s+tout|show\s+all|see\s+all)\b/gi, '').trim();
+                if (isCategoryBlocked(hdCleanTxt, hdSlug)) {
+                    // Masque aussi les cartes éventuellement rattachées à cette étagère dédiée si elles n'avaient pas encore de lien catégorie
+                    if (!containerHasVisibleCategoryCards(hd.parentElement || hd)) {
+                        hideEmptyCategoryShelf(hd, mainEl);
+                    }
                 }
             }
         }
@@ -11040,7 +11073,6 @@
         // C. Inspecte chaque rangée contenant des cartes masquées :
         //    - 0 carte visible restante -> masque toute l'étagère (titre + « Afficher tout > »)
         //    - >= 1 carte visible restante -> plafonne la largeur (flex-grow: 0) à sa taille normale d'origine (1/N)
-        var hiddenCards = mainEl.querySelectorAll('.tp9-blocked-category-hidden');
         var affectedRows = new Set();
         for (var hc = 0; hc < hiddenCards.length; hc++) {
             var hCard = hiddenCards[hc];
@@ -11210,6 +11242,9 @@
 
         // D. Filet de sécurité final contre toute barre « Afficher tout > » / « Afficher plus » orpheline
         //    (par ex. restée juste sous une étagère masquée ou pointant vers une catégorie bloquée)
+        if (onChannelSubTab) {
+            return;
+        }
         var actionLinksAndBtns = mainEl.querySelectorAll('a[href], button');
         for (var al = 0; al < actionLinksAndBtns.length; al++) {
             var actEl = actionLinksAndBtns[al];
@@ -11693,12 +11728,12 @@
         setInterval(sansProxyBufferTick, 600);
 
         var observer = new MutationObserver(function (records) {
-            // Un message de tchat ne déplace ni le bouton ni les éléments globaux d'UI.
-            if (mutationsOnlyInChat(records)) {
+            // Un message de tchat ou une miniature VOD animée au survol ne déplace ni le bouton ni les éléments globaux d'UI.
+            if (mutationsOnlyInChat(records) || (typeof mutationsOnlyInThumbnailPreview === 'function' && mutationsOnlyInThumbnailPreview(records))) {
                 return;
             }
             if (!document.hidden) {
-                scheduleTwitchUIScan();
+                scheduleTwitchUIScan(records);
                 throttledPositionPlayerUI();
             }
         });

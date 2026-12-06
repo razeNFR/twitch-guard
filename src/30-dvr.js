@@ -3473,6 +3473,16 @@
                         }
                         if (typeof shouldBlockAutoplayForVideo === 'function' && shouldBlockAutoplayForVideo(selfVid)) {
                             pauseAutoplayVideo(selfVid);
+                            var nowAp = Date.now();
+                            if (!selfVid.__tp9ApWinStart || (nowAp - selfVid.__tp9ApWinStart) > 1500) {
+                                selfVid.__tp9ApWinStart = nowAp;
+                                selfVid.__tp9ApBlockCount = 0;
+                            }
+                            selfVid.__tp9ApBlockCount = (selfVid.__tp9ApBlockCount || 0) + 1;
+                            // Évite les boucles serrées play() -> NotAllowedError -> play() sur les carrousels hors ligne
+                            if (selfVid.__tp9ApBlockCount > 2) {
+                                return Promise.resolve();
+                            }
                             return createAutoplayBlockedPromise();
                         }
                         if (!selfVid.__tp9SdaMetaHooked) {
@@ -4621,6 +4631,52 @@
     var TWITCH_CHAT_MESSAGES =
         '.chat-scrollable-area__message-container, [data-a-target="chat-scroller"]';
 
+    function isChannelSubTabPath() {
+        try {
+            var p = (typeof location !== 'undefined' && location.pathname) || '';
+            return /^\/[^/]+\/(?:videos|clips|about|schedule)(?:\/|$)/i.test(p);
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function isOfflineChannelPage() {
+        try {
+            if (typeof document === 'undefined' || !document.querySelector) return false;
+            var hasOffline = !!document.querySelector(
+                '.channel-status-info--offline, [data-a-target="player-overlay-ChannelOffline"], [class*="channel-status-info--offline"]'
+            );
+            if (!hasOffline) return false;
+            var hasLive = !!document.querySelector(
+                '[data-a-target="live-ChannelStatusTextIndicator"], .tw-channel-status-text-indicator, .live-indicator-container'
+            );
+            return !hasLive;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    var TWITCH_THUMBNAIL_PREVIEW_SEL =
+        '[class*="preview-card-thumbnail"], ' +
+        '[data-a-target="preview-card-image-link"], ' +
+        '.tw-animated-thumbnail, ' +
+        '[class*="animated-thumbnail"], ' +
+        '.video-preview-card__preview-image';
+
+    function mutationsOnlyInThumbnailPreview(records) {
+        if (!records || !records.length) {
+            return false;
+        }
+        for (var i = 0; i < records.length; i++) {
+            var target = records[i].target;
+            var el = target && target.nodeType === 1 ? target : target && target.parentElement;
+            if (!el || !el.closest || !el.closest(TWITCH_THUMBNAIL_PREVIEW_SEL)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     function mutationsOnlyInChat(records) {
         if (!records || !records.length) {
             return false;
@@ -4645,7 +4701,7 @@
         if (scriptIsOff() || twitchUIScanPending || (typeof document !== 'undefined' && document.hidden)) {
             return;
         }
-        if (mutationsOnlyInChat(records)) {
+        if (mutationsOnlyInChat(records) || mutationsOnlyInThumbnailPreview(records)) {
             return;
         }
         var hasBlockedCats = Boolean(
@@ -4745,6 +4801,7 @@
     // bandeau peut porter lui-même.
     var TWITCH_PROTECTED_PROMO =
         TWITCH_FOLLOW_ANY + ',' +
+        '#tp9-player-btn, .tp9-player-docked, #tp9-dashboard,' +
         'h1, video,' +
         '[data-a-target*="notification"],' +
         'button[aria-label*="otification" i],' +
@@ -4774,6 +4831,7 @@
 
     var TWITCH_PROTECTED =
         TWITCH_FOLLOW_ANY + ',' +
+        '#tp9-player-btn, .tp9-player-docked, #tp9-dashboard,' +
         'h1, h2, video,' +
         '[data-a-target*="notification"],' +
         'button[aria-label*="otification" i],' +
@@ -5041,43 +5099,48 @@
         if (pageConfig.hideTwitchSubButtons) {
             // Tous les boutons d'achat de la page + encart complet « Objectifs de <streamer> »,
             // hors tchat, barres de navigation et lecteur.
+            var onSubTab = isChannelSubTabPath();
             var area = document.querySelector('main') || document.body;
-            var goalsScope = document.querySelector('.channel-root__info') || area;
-            scanTwitchCreatorGoals(goalsScope);
-            Array.prototype.forEach.call(
-                area.querySelectorAll('button'),
-                function (el) {
-                    if (el.closest('[data-tp9-hide]') || el.closest(TWITCH_SUB_EXCLUDED)) {
-                        return;
+            var goalsScope = document.querySelector('.channel-root__info') || (onSubTab ? null : area);
+            if (goalsScope) {
+                scanTwitchCreatorGoals(goalsScope);
+            }
+            if (!onSubTab) {
+                Array.prototype.forEach.call(
+                    area.querySelectorAll('button'),
+                    function (el) {
+                        if (el.closest('[data-tp9-hide]') || el.closest(TWITCH_SUB_EXCLUDED)) {
+                            return;
+                        }
+                        if (!twitchIsSubButton(el)) {
+                            return;
+                        }
+                        var root = twitchHideRoot(el, area);
+                        if (!twitchSafeToHide(root, 70, TWITCH_PROTECTED)) {
+                            root = el;
+                        }
+                        // Bouton en deux morceaux (le texte + la flèche du
+                        // menu) : on masque les deux ensemble.
+                        var group = root.parentElement;
+                        if (
+                            group &&
+                            group !== area &&
+                            group.children.length <= 3 &&
+                            twitchSafeToHide(group, 70, TWITCH_PROTECTED)
+                        ) {
+                            var groupRoot = twitchHideRoot(group, area);
+                            root = twitchSafeToHide(groupRoot, 70, TWITCH_PROTECTED) ? groupRoot : group;
+                        }
+                        if (!twitchSafeToHide(root, 70, TWITCH_PROTECTED)) {
+                            return;
+                        }
+                        tagTwitchHidden(root, 'subs');
                     }
-                    if (!twitchIsSubButton(el)) {
-                        return;
-                    }
-                    var root = twitchHideRoot(el, area);
-                    if (!twitchSafeToHide(root, 70, TWITCH_PROTECTED)) {
-                        root = el;
-                    }
-                    // Bouton en deux morceaux (le texte + la flèche du
-                    // menu) : on masque les deux ensemble.
-                    var group = root.parentElement;
-                    if (
-                        group &&
-                        group !== area &&
-                        group.children.length <= 3 &&
-                        twitchSafeToHide(group, 70, TWITCH_PROTECTED)
-                    ) {
-                        var groupRoot = twitchHideRoot(group, area);
-                        root = twitchSafeToHide(groupRoot, 70, TWITCH_PROTECTED) ? groupRoot : group;
-                    }
-                    if (!twitchSafeToHide(root, 70, TWITCH_PROTECTED)) {
-                        return;
-                    }
-                    tagTwitchHidden(root, 'subs');
-                }
-            );
+                );
+            }
         }
 
-        if (pageConfig.hideTwitchPromo) {
+        if (pageConfig.hideTwitchPromo && !isChannelSubTabPath()) {
             // Le bandeau est posé avant que la section « Concernant »
             // ne se charge : le bloc choisi pouvait alors être celui qui
             // allait la recevoir, d'où le grand fond noir. On revérifie
@@ -5739,7 +5802,7 @@
 
     var twitchRootFiberFallbackLastAt = 0;
 
-    function findTwitchPlayerParts() {
+    function findTwitchPlayerParts(skipRootFallback) {
         // Chemin court : remonte d'abord depuis le DOM du lecteur vidéo
         // (~100 à ~1 000 nœuds au lieu de parcourir les 300 000 nœuds de #root).
         var playerEl = null;
@@ -5777,11 +5840,14 @@
             }
         } catch (e) {}
 
-        // Hors page de chaîne ou de VOD (ex: Accueil, Parcourir), ou lorsqu'aucun
-        // lecteur vidéo n'est monté dans le DOM, ne JAMAIS parcourir les ~200 000+
-        // nœuds Fiber de #root sur le thread principal.
+        if (skipRootFallback || isOfflineChannelPage()) {
+            return partialLocalParts;
+        }
+        // Hors page de chaîne live ou de VOD (/videos/<id>), sur les onglets secondaires
+        // (/<chaîne>/videos, /clips, /about, /schedule), ou lorsqu'aucun lecteur vidéo
+        // n'est monté dans le DOM, ne JAMAIS parcourir les ~200 000+ nœuds Fiber de #root.
         var onChannelOrVod = Boolean(
-            (typeof getTestChannel === 'function' && getTestChannel()) ||
+            ((typeof getTestChannel === 'function' && getTestChannel()) && !isChannelSubTabPath()) ||
             (typeof getCurrentVodRouteId === 'function' && getCurrentVodRouteId())
         );
         if (!onChannelOrVod) {

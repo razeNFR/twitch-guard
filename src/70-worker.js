@@ -2144,7 +2144,7 @@
             }
             // Demande de jeton : c'est la page qui l'envoie, elle seule
             // a les en-têtes de la session Twitch.
-            function __sp_gql(body){
+            function __sp_gql(body, opts){
                 return new Promise(function(resolve, reject){
                     if (!__tp_bc) {
                         reject(new Error("canal indisponible"));
@@ -2154,7 +2154,7 @@
                     var timer = setTimeout(function(){
                         delete __sp_gqlWait[id];
                         reject(new Error("pas de réponse de la page"));
-                    }, 8000);
+                    }, (opts && opts.timeoutMs) || 8000);
                     __sp_gqlWait[id] = function(data){
                         clearTimeout(timer);
                         if (data.error) {
@@ -2163,7 +2163,12 @@
                             resolve(data);
                         }
                     };
-                    __sp_post({ type: "spGql", id: id, body: JSON.stringify(body) });
+                    __sp_post({
+                        type: "spGql",
+                        id: id,
+                        body: JSON.stringify(body),
+                        vaftSession: Boolean(opts && opts.vaftSession)
+                    });
                 });
             }
             // Le rendu du secours le plus proche de celui qu'on regarde
@@ -4063,12 +4068,23 @@
                         toAppend = fresh.slice(0, __vsp_MAX_INGEST);
                         toAppend.forEach(w.markSeen);
                     }
+                    function __vsp_mapLineKey(mapLine){
+                        if (!mapLine) return null;
+                        var uriStart = mapLine.indexOf('URI="');
+                        if (uriStart < 0) return mapLine.trim();
+                        var valStart = uriStart + 5;
+                        var uriEnd = mapLine.indexOf('"', valStart);
+                        if (uriEnd <= valStart) return mapLine.trim();
+                        var uri = mapLine.substring(valStart, uriEnd);
+                        var tail = mapLine.substring(uriEnd + 1).trim();
+                        return __vsp_segUriKey(uri) + "|" + tail;
+                    }
                     var firstNew = toAppend[0];
                     var seamlessContinuation = Boolean(
                         sourceChanged &&
                         lastWinTail &&
                         uriAnchoredToTail &&
-                        firstNew.mapLine === lastWinTail.mapLine &&
+                        __vsp_mapLineKey(firstNew.mapLine) === __vsp_mapLineKey(lastWinTail.mapLine) &&
                         firstNew.keyLine === lastWinTail.keyLine &&
                         (!opts.primaryCodec || !opts.shadowCodec || opts.primaryCodec === opts.shadowCodec) &&
                         (!opts.primaryContainer || !opts.shadowContainer || opts.primaryContainer === opts.shadowContainer)
@@ -4208,6 +4224,52 @@
                 };
                 return w;
             }
+            function __vsp_primaryReturnState(w, tailSegments){
+                var nonAd = [];
+                for (var i = 0; i < tailSegments.length; i++) {
+                    if (tailSegments[i].classification !== "ad") nonAd.push(tailSegments[i]);
+                }
+                if (!nonAd.length) return { hasFresh: false, tailUriMatched: false };
+                var lastWinTail = w.items.length ? w.items[w.items.length - 1] : null;
+                var lastWinUriKey = lastWinTail ? __vsp_segUriKey(lastWinTail.uri) : null;
+                var lastSeenUriIdx = -1;
+                for (var j = 0; j < nonAd.length; j++) {
+                    if (w.seenUriSet[__vsp_segUriKey(nonAd[j].uri)]) {
+                        lastSeenUriIdx = j;
+                    }
+                }
+                var tailUriMatched = Boolean(
+                    lastSeenUriIdx >= 0 &&
+                    lastWinUriKey &&
+                    __vsp_segUriKey(nonAd[lastSeenUriIdx].uri) === lastWinUriKey
+                );
+                var prevLastEndMs = w.lastServedEndMs;
+                var hasFresh = false;
+                if (lastSeenUriIdx >= 0) {
+                    for (var u = lastSeenUriIdx + 1; u < nonAd.length; u++) {
+                        var su = nonAd[u];
+                        if (w.seenUriSet[__vsp_segUriKey(su.uri)]) continue;
+                        if (prevLastEndMs !== null && su.pdtMs !== null) {
+                            var tolU = Math.max(450, Math.round(Math.max(1000, Math.round(su.durationSec * 1000)) * 0.45));
+                            if (su.pdtMs < prevLastEndMs - tolU) continue;
+                        }
+                        hasFresh = true;
+                        break;
+                    }
+                } else {
+                    for (var p = 0; p < nonAd.length; p++) {
+                        var sp = nonAd[p];
+                        if (w.isAlreadySeen(sp)) continue;
+                        if (prevLastEndMs !== null && sp.pdtMs !== null) {
+                            var tolP = Math.max(450, Math.round(Math.max(1000, Math.round(sp.durationSec * 1000)) * 0.45));
+                            if (sp.pdtMs < prevLastEndMs - tolP) continue;
+                        }
+                        hasFresh = true;
+                        break;
+                    }
+                }
+                return { hasFresh: hasFresh, tailUriMatched: tailUriMatched && hasFresh };
+            }
             function __vsp_decide(opts){
                 var w = opts.window;
                 var primary = opts.primaryParsed;
@@ -4220,7 +4282,7 @@
                 }
                 var isInitial = opts.isInitialPlaylist;
                 var primaryHasAd = isInitial
-                    ? (primary.verdict === "full-ad" || primary.verdict === "partial-ad" || primary.hasPrefetchAd)
+                    ? (primary.verdict === "full-ad" || primary.hasPrefetchAd || (primary.verdict === "partial-ad" && primary.hasActiveAdAtLiveEdge))
                     : primary.hasActiveAdAtLiveEdge;
                 var primaryCleanAtEdge = !primaryHasAd && (primary.verdict === "clean" || primary.verdict === "partial-ad");
                 var onShadow = Boolean(w.activeSourceId && w.activeSourceId.indexOf("shadow@") === 0);
@@ -4297,6 +4359,28 @@
                 var spliceEvent = null;
                 var ingestRes;
 
+                var holdCooldownForReturn = false;
+                if (primaryCleanAtEdge && onShadow && cleanShadow) {
+                    if (w.consecutiveCleanPrimary < __vsp_CLEAN_STREAK_RETURN) {
+                        holdCooldownForReturn = true;
+                    } else if (w.consecutiveCleanPrimary < 8) {
+                        var checkTail = primary.verdict === "clean" ? primary : primary.cleanTailOnly();
+                        var retState = __vsp_primaryReturnState(w, checkTail.segments);
+                        var shH = (opts.shadowMeta && opts.shadowMeta.height) || 0;
+                        var prH = (opts.primaryMeta && opts.primaryMeta.height) || 0;
+                        var sameOrHigherQ = !prH || !shH || shH >= prH;
+                        if (!retState.hasFresh) {
+                            // Le flux principal est encore en retard de 1-2 s sur l'ombre : on évite
+                            // un trou de 0 segment qui viderait le tampon d'Amazon IVS.
+                            holdCooldownForReturn = true;
+                        } else if (!retState.tailUriMatched && sameOrHigherQ && w.consecutiveCleanPrimary < 7) {
+                            // Attendre 1-4 polls max que primary retrouve l'URI de queue pour sortir
+                            // sans #EXT-X-DISCONTINUITY (seamless comme à l'entrée).
+                            holdCooldownForReturn = true;
+                        }
+                    }
+                }
+
                 if (primaryHasAd && cleanShadow) {
                     sourceUsed = "shadow";
                     w.noteHoldPass(false);
@@ -4333,7 +4417,7 @@
                         shadowContainer: shadowContainer
                     });
                     spliceEvent = ingestRes.spliceEvent;
-                } else if (primaryCleanAtEdge && onShadow && w.consecutiveCleanPrimary < __vsp_CLEAN_STREAK_RETURN && cleanShadow) {
+                } else if (holdCooldownForReturn) {
                     sourceUsed = "shadow-cooldown";
                     w.noteHoldPass(false);
                     ingestRes = w.ingest({
@@ -4486,6 +4570,33 @@
                     return null;
                 });
             }
+            function __vsp_fetchVaftPageToken(login, platform, playerType){
+                var payload = {
+                    operationName: "PlaybackAccessToken",
+                    variables: {
+                        isLive: true,
+                        login: login,
+                        isVod: false,
+                        vodID: "",
+                        playerType: playerType,
+                        platform: platform
+                    },
+                    extensions: {
+                        persistedQuery: {
+                            version: 1,
+                            sha256Hash: __sp_TOKEN_HASH
+                        }
+                    }
+                };
+                return __sp_gql(payload, { vaftSession: true, timeoutMs: __vsp_REQ_TIMEOUT_MS })
+                    .then(function(res){
+                        if (!res || res.status !== 200 || !res.body) return null;
+                        var json = JSON.parse(res.body);
+                        var tok = json && json.data && json.data.streamPlaybackAccessToken;
+                        return (tok && tok.value && tok.signature) ? tok : null;
+                    })
+                    .catch(function(){ return null; });
+            }
             function __vsp_getState(login){
                 var key = String(login || "").trim().toLowerCase();
                 if (!key) return null;
@@ -4621,7 +4732,24 @@
                     }
                 }, delayMs);
             }
-            function __vsp_buildShadowMasterUrl(login, cand, tok){
+            function __vsp_buildShadowMasterUrl(login, cand, tok, usherParams){
+                if (usherParams) {
+                    try {
+                        var base = new URL("https://usher.ttvnw.net/api/v2/channel/hls/" + encodeURIComponent(login) + ".m3u8" + usherParams);
+                        base.searchParams.delete("parent_domains");
+                        base.searchParams.set("allow_source", "true");
+                        base.searchParams.set("allow_audio_only", "true");
+                        base.searchParams.set("fast_bread", "true");
+                        base.searchParams.set("multigroup_video", "false");
+                        base.searchParams.set("p", String(Math.floor(Math.random() * 9999999)));
+                        base.searchParams.set("platform", cand.platform);
+                        base.searchParams.set("playlist_include_framerate", "true");
+                        base.searchParams.set("supported_codecs", "avc1");
+                        base.searchParams.set("sig", tok.signature);
+                        base.searchParams.set("token", tok.value);
+                        return base.toString();
+                    } catch(eUsherClone) {}
+                }
                 return "https://usher.ttvnw.net/api/v2/channel/hls/" + encodeURIComponent(login) + ".m3u8" +
                     "?allow_source=true&allow_audio_only=true&fast_bread=true" +
                     "&include_unavailable=true&multigroup_video=false" +
@@ -4655,9 +4783,11 @@
                     if (!__vsp_on() || __vsp_channels[st.login] !== st) {
                         return { ok: false, cand: cand, reason: "annulé" };
                     }
-                    var tok = await __vsp_fetchShadowToken(st.login, cand.platform, cand.playerType);
+                    var tok = cand.vaftSession
+                        ? await __vsp_fetchVaftPageToken(st.login, cand.platform, cand.playerType)
+                        : await __vsp_fetchShadowToken(st.login, cand.platform, cand.playerType);
                     if (!tok) return { ok: false, cand: cand, reason: "no-token" };
-                    var masterUrl = __vsp_buildShadowMasterUrl(st.login, cand, tok);
+                    var masterUrl = __vsp_buildShadowMasterUrl(st.login, cand, tok, st.usherParams);
                     var masterTxt = await __vsp_fetchText(masterUrl, __vsp_REQ_TIMEOUT_MS);
                     if (!masterTxt || masterTxt.indexOf("#EXT-X-STREAM-INF:") < 0) {
                         return { ok: false, cand: cand, reason: "usher-err" };
@@ -4807,6 +4937,22 @@
                     __vsp_applyShadowHit(st, sdRace.hit, false);
                     return true;
                 }
+                // Palier 3 (secours VAFT via la page) : si toutes les sources anonymes ont pris une pub,
+                // utilise la session navigateur officielle (Client-Integrity / Client-Version / paramètres
+                // Usher natifs) exactement comme le userscript VAFT sur popout → embed → autoplay.
+                var vaftCands = [
+                    { platform: "web",     playerType: "popout",   label: "vaft/popout",   vaftSession: true },
+                    { platform: "web",     playerType: "embed",    label: "vaft/embed",    vaftSession: true },
+                    { platform: "android", playerType: "autoplay", label: "vaft/autoplay", vaftSession: true }
+                ];
+                for (var vi = 0; vi < vaftCands.length; vi++) {
+                    if (!__vsp_on() || __vsp_channels[st.login] !== st) return false;
+                    var vRes = await __vsp_probeShadowCandidate(st, vaftCands[vi], wantedH);
+                    if (vRes && vRes.ok) {
+                        __vsp_applyShadowHit(st, vRes, false);
+                        return true;
+                    }
+                }
                 return false;
             }
             function __vsp_warmShadowAsync(st, force){
@@ -4892,6 +5038,12 @@
                 __vsp_activeChannel = login;
                 var ext = __vsp_filterMasterAndExtract(masterUrl, masterText);
                 var st = __vsp_getState(login);
+                try {
+                    var mParsedU = new URL(masterUrl);
+                    if (mParsedU && mParsedU.search) {
+                        st.usherParams = mParsedU.search;
+                    }
+                } catch(eUp) {}
                 if (st.closeTimer) { clearTimeout(st.closeTimer); st.closeTimer = null; }
                 st.window.reset();
                 st.inAdBreak = false;
@@ -4945,9 +5097,10 @@
                 if (parsed.verdict === "master" || parsed.verdict === "empty") {
                     return { handled: true, text: text };
                 }
-                var isInitial = !st.window.hasSeenContent;
+                var recentlyEndedClassicAd = Boolean(info && info.lastEndAt > 0 && (Date.now() - info.lastEndAt) < 45000);
+                var isInitial = !st.window.hasSeenContent && !recentlyEndedClassicAd;
                 var hasAd = isInitial
-                    ? (parsed.verdict === "full-ad" || parsed.verdict === "partial-ad" || parsed.hasPrefetchAd)
+                    ? (parsed.verdict === "full-ad" || parsed.hasPrefetchAd || (parsed.verdict === "partial-ad" && parsed.hasActiveAdAtLiveEdge))
                     : parsed.hasActiveAdAtLiveEdge;
                 if (hasAd) {
                     var now = Date.now();
@@ -4978,6 +5131,19 @@
                         ]);
                     } else {
                         __vsp_scheduleRefresh(st);
+                    }
+                } else if (
+                    st.window.activeSourceId &&
+                    st.window.activeSourceId.indexOf("shadow@") === 0 &&
+                    st.shadowVariantUrl
+                ) {
+                    var nowCd = Date.now();
+                    var cdEndMs = st.window.lastServedEndMs;
+                    var cdShSegs = st.shadowParsed && st.shadowParsed.segments;
+                    var cdShLastPdt = (cdShSegs && cdShSegs.length) ? cdShSegs[cdShSegs.length - 1].pdtMs : null;
+                    var cdShLags = Boolean(cdEndMs !== null && cdShLastPdt !== null && cdShLastPdt < cdEndMs - 500);
+                    if ((nowCd - st.shadowFetchedAt) >= __vsp_STALE_ON_AD_MS || (cdShLags && (nowCd - st.shadowFetchedAt) >= 200)) {
+                        await __vsp_refreshShadowNow(st);
                     }
                 }
                 var res = __vsp_decide({

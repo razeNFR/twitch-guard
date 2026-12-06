@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch Guard
 // @namespace    twitch-guard
-// @version      1.16.2
+// @version      1.16.4
 // @author       razeNFR
 // @description  Twitch Guard : bloque les pubs Twitch (Adblock Swap+/Swap/VOD & Proxys), débloque les VOD sub-only, récupère l'audio DMCA, retour arrière live (DVR), émotes BTTV/7TV/FFZ et dashboard de statistiques
 // @match        https://www.twitch.tv/*
@@ -14,6 +14,11 @@
 // ==/UserScript==
 
 // ==Changelog==
+// 1.16.4
+// - Correctif des pubs de début (preroll) et chargements en boucle sur Swap+ / Swap normal (aligné sur VAFT) : le flux principal en Swap+ utilise désormais « popout » au lieu d'« embed » (évite les pubs de début de 15 s déclenchées par embed), ajout d'un palier de secours façon VAFT officiel (via la page avec les en-têtes de session et les paramètres Usher natifs de Twitch) lorsque toutes les sources anonymes reçoivent une pub, et suppression du redéclenchement de Swap+ juste après une pub gérée par le Swap normal (fini le chargement en boucle de 20 s) || Fixed preroll ads and post-preroll buffering loops on Swap+ / Classic Swap (aligned with VAFT): Swap+ primary stream now uses "popout" instead of "embed" (avoiding forced 15s embed prerolls), added a VAFT-style browser-session backup tier (routed via the page with official session headers and native Twitch Usher params) whenever all anonymous sources hit ads, and prevented Swap+ from falsely re-triggering right after Classic Swap finishes a preroll (eliminating 20s buffering loops)
+// - Correctif du freeze et crash d'onglet sous Firefox sur les chaînes hors ligne et les listes de VOD (/<chaîne>/videos) : coupe la boucle de refus/relance de « Stopper l'autoplay des chaînes hors ligne », stoppe la rafale de requêtes 404 du préchauffage sur les chaînes hors ligne (cooldown 45 s + arrêt hors live), protège explicitement le bouton bouclier contre « Masquer les boutons S'abonner / Bits », coupe la réinitialisation en boucle (`video.load()`) du lecteur caché d'aperçu barre latérale quand il est déjà fermé, supprime les sélecteurs CSS :has() imbriqués sur les grilles de cartes et évite le parcours géant Fiber #root hors page live || Fixed Firefox tab freezes and crashes on offline channel pages and VOD lists (/<channel>/videos): breaks tight play/reject retry loops in "Stop offline channel autoplay", stops endless 404 pre-warming request storms on offline channels (45s miss cooldown + skip when offline), explicitly protects the shield button from "Hide Subscribe / Bits buttons", stops the hidden sidebar live-preview `<video>` from calling `video.load()` on every page `mouseover` while already closed, removes nested :has() CSS selectors on card grids, and skips #root Fiber fallback traversals on offline channels and /videos, /clips, /about, and /schedule sub-tabs
+// 1.16.3
+// - Sortie de pub Swap+ ultra-fluide (fini le freeze + petit retour en arrière après les midrolls) : maintient le rafraîchissement rapide de l'ombre pendant la phase de retour, attend que le flux principal ait réellement rattrapé la queue de l'ombre (évite les trous de 2 s et les balises #EXT-X-DISCONTINUITY qui faisaient vider le tampon à Amazon IVS) et normalise la comparaison URI des balises #EXT-X-MAP (fMP4) pour des jointures 100 % seamless entre serveurs CDN || Ultra-smooth Swap+ ad exit (eliminates post-midroll freezes and brief rewinds): keeps fast shadow refreshes active during return cooldown, waits until the primary stream has genuinely caught up to the shadow tail (preventing 2s segment stalls and unnecessary #EXT-X-DISCONTINUITY tags that flushed Amazon IVS's buffer), and normalizes #EXT-X-MAP (fMP4) URI comparison for 100% seamless splices across CDN edges
 // 1.16.2
 // - Nouveau panneau Tchat VOD natif pour le retour arrière DVR (façon XtraPlus) : remplace l'injection IRC qui était ignorée par le dédoublonnage React de Twitch par un panneau Tchat VOD superposé alimenté directement par VideoCommentsByOffsetOrCursor (+ pont IRC local sur les ~10 dernières secondes), avec émotes Twitch + BTTV/7TV/FFZ, badges, couleurs lisibles pour les pseudos sombres, Split Chat, pause au scroll, verrouillage de l'envoi de messages pendant la lecture VOD (avec bouton DIRECT) et retour instantané au tchat live intact au clic sur DIRECT || New native VOD Chat overlay panel for DVR rewind (XtraPlus-style): replaces IRC socket injection (which Twitch's React msg-id deduplication dropped) with a dedicated VOD chat overlay fed directly by VideoCommentsByOffsetOrCursor (+ local IRC bridge for the latest ~10s), featuring Twitch + BTTV/7TV/FFZ emotes, badges, readable colors for dark usernames, Split Chat, scroll pause, disabled live message sending during VOD replay (with quick LIVE button), and instant restore of untouched live chat on LIVE
 // - Correctifs Adblock Swap+ / Swap normal sous Firefox : démarrage rapide du lecteur de secours rétabli (startFragPrefetch & prefetch 1 conservés tout en gardant le verrouillage audio 1.00x sans grésillement sous Firefox) et conservation du blocage de pub sans fuite lors d'un basculement Swap+ → Swap normal (tout en débloquant instantanément le 1440p/4K HEVC) || Adblock Swap+ / Classic Swap fixes on Firefox: restored fast backup player startup (keeping startFragPrefetch & prefetch 1 alongside the Firefox 1.00x anti-crackling audio lock) and preserved leak-free ad blocking when switching from Swap+ to Classic Swap (while still unlocking 1440p/4K HEVC immediately)
@@ -155,7 +160,7 @@
         Math.random().toString(36).substring(2, 9);
 
     // Doit être tenu à jour avec le @version de l'en-tête du script.
-    var CURRENT_VERSION = '1.16.2';
+    var CURRENT_VERSION = '1.16.4';
 
     // Même URL que @updateURL : contient toujours la dernière version
     // publiée. On la relit nous-même (plutôt que de compter sur le
@@ -4602,7 +4607,7 @@
         } catch (e) {}
         if (!found && typeof findTwitchPlayerParts === 'function') {
             try {
-                var globalParts = findTwitchPlayerParts();
+                var globalParts = findTwitchPlayerParts(true);
                 if (globalParts && globalParts.player && typeof globalParts.player.getHTMLVideoElement === 'function') {
                     var pVid = globalParts.player.getHTMLVideoElement();
                     if (!pVid || pVid === video) {
@@ -4951,10 +4956,14 @@
         } finally {
             video.__tp9PausingNow = false;
         }
-        if (video.__tp9CtrlPauseQueued) return;
+        var nowPause = Date.now();
+        if (video.__tp9CtrlPauseQueued || (video.__tp9LastCtrlPauseAt && (nowPause - video.__tp9LastCtrlPauseAt) < 300)) {
+            return;
+        }
         video.__tp9CtrlPauseQueued = true;
         var syncControllerPause = function () {
             video.__tp9CtrlPauseQueued = false;
+            video.__tp9LastCtrlPauseAt = Date.now();
             if (!video.isConnected || !shouldBlockAutoplayForVideo(video)) return;
             video.__tp9AutoplayPaused = true;
             var parts = getPlayerPartsForVideo(video);
@@ -15804,6 +15813,16 @@ function showAddProxyForm() {
                         }
                         if (typeof shouldBlockAutoplayForVideo === 'function' && shouldBlockAutoplayForVideo(selfVid)) {
                             pauseAutoplayVideo(selfVid);
+                            var nowAp = Date.now();
+                            if (!selfVid.__tp9ApWinStart || (nowAp - selfVid.__tp9ApWinStart) > 1500) {
+                                selfVid.__tp9ApWinStart = nowAp;
+                                selfVid.__tp9ApBlockCount = 0;
+                            }
+                            selfVid.__tp9ApBlockCount = (selfVid.__tp9ApBlockCount || 0) + 1;
+                            // Évite les boucles serrées play() -> NotAllowedError -> play() sur les carrousels hors ligne
+                            if (selfVid.__tp9ApBlockCount > 2) {
+                                return Promise.resolve();
+                            }
                             return createAutoplayBlockedPromise();
                         }
                         if (!selfVid.__tp9SdaMetaHooked) {
@@ -16952,6 +16971,52 @@ function showAddProxyForm() {
     var TWITCH_CHAT_MESSAGES =
         '.chat-scrollable-area__message-container, [data-a-target="chat-scroller"]';
 
+    function isChannelSubTabPath() {
+        try {
+            var p = (typeof location !== 'undefined' && location.pathname) || '';
+            return /^\/[^/]+\/(?:videos|clips|about|schedule)(?:\/|$)/i.test(p);
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function isOfflineChannelPage() {
+        try {
+            if (typeof document === 'undefined' || !document.querySelector) return false;
+            var hasOffline = !!document.querySelector(
+                '.channel-status-info--offline, [data-a-target="player-overlay-ChannelOffline"], [class*="channel-status-info--offline"]'
+            );
+            if (!hasOffline) return false;
+            var hasLive = !!document.querySelector(
+                '[data-a-target="live-ChannelStatusTextIndicator"], .tw-channel-status-text-indicator, .live-indicator-container'
+            );
+            return !hasLive;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    var TWITCH_THUMBNAIL_PREVIEW_SEL =
+        '[class*="preview-card-thumbnail"], ' +
+        '[data-a-target="preview-card-image-link"], ' +
+        '.tw-animated-thumbnail, ' +
+        '[class*="animated-thumbnail"], ' +
+        '.video-preview-card__preview-image';
+
+    function mutationsOnlyInThumbnailPreview(records) {
+        if (!records || !records.length) {
+            return false;
+        }
+        for (var i = 0; i < records.length; i++) {
+            var target = records[i].target;
+            var el = target && target.nodeType === 1 ? target : target && target.parentElement;
+            if (!el || !el.closest || !el.closest(TWITCH_THUMBNAIL_PREVIEW_SEL)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     function mutationsOnlyInChat(records) {
         if (!records || !records.length) {
             return false;
@@ -16976,7 +17041,7 @@ function showAddProxyForm() {
         if (scriptIsOff() || twitchUIScanPending || (typeof document !== 'undefined' && document.hidden)) {
             return;
         }
-        if (mutationsOnlyInChat(records)) {
+        if (mutationsOnlyInChat(records) || mutationsOnlyInThumbnailPreview(records)) {
             return;
         }
         var hasBlockedCats = Boolean(
@@ -17076,6 +17141,7 @@ function showAddProxyForm() {
     // bandeau peut porter lui-même.
     var TWITCH_PROTECTED_PROMO =
         TWITCH_FOLLOW_ANY + ',' +
+        '#tp9-player-btn, .tp9-player-docked, #tp9-dashboard,' +
         'h1, video,' +
         '[data-a-target*="notification"],' +
         'button[aria-label*="otification" i],' +
@@ -17105,6 +17171,7 @@ function showAddProxyForm() {
 
     var TWITCH_PROTECTED =
         TWITCH_FOLLOW_ANY + ',' +
+        '#tp9-player-btn, .tp9-player-docked, #tp9-dashboard,' +
         'h1, h2, video,' +
         '[data-a-target*="notification"],' +
         'button[aria-label*="otification" i],' +
@@ -17372,43 +17439,48 @@ function showAddProxyForm() {
         if (pageConfig.hideTwitchSubButtons) {
             // Tous les boutons d'achat de la page + encart complet « Objectifs de <streamer> »,
             // hors tchat, barres de navigation et lecteur.
+            var onSubTab = isChannelSubTabPath();
             var area = document.querySelector('main') || document.body;
-            var goalsScope = document.querySelector('.channel-root__info') || area;
-            scanTwitchCreatorGoals(goalsScope);
-            Array.prototype.forEach.call(
-                area.querySelectorAll('button'),
-                function (el) {
-                    if (el.closest('[data-tp9-hide]') || el.closest(TWITCH_SUB_EXCLUDED)) {
-                        return;
+            var goalsScope = document.querySelector('.channel-root__info') || (onSubTab ? null : area);
+            if (goalsScope) {
+                scanTwitchCreatorGoals(goalsScope);
+            }
+            if (!onSubTab) {
+                Array.prototype.forEach.call(
+                    area.querySelectorAll('button'),
+                    function (el) {
+                        if (el.closest('[data-tp9-hide]') || el.closest(TWITCH_SUB_EXCLUDED)) {
+                            return;
+                        }
+                        if (!twitchIsSubButton(el)) {
+                            return;
+                        }
+                        var root = twitchHideRoot(el, area);
+                        if (!twitchSafeToHide(root, 70, TWITCH_PROTECTED)) {
+                            root = el;
+                        }
+                        // Bouton en deux morceaux (le texte + la flèche du
+                        // menu) : on masque les deux ensemble.
+                        var group = root.parentElement;
+                        if (
+                            group &&
+                            group !== area &&
+                            group.children.length <= 3 &&
+                            twitchSafeToHide(group, 70, TWITCH_PROTECTED)
+                        ) {
+                            var groupRoot = twitchHideRoot(group, area);
+                            root = twitchSafeToHide(groupRoot, 70, TWITCH_PROTECTED) ? groupRoot : group;
+                        }
+                        if (!twitchSafeToHide(root, 70, TWITCH_PROTECTED)) {
+                            return;
+                        }
+                        tagTwitchHidden(root, 'subs');
                     }
-                    if (!twitchIsSubButton(el)) {
-                        return;
-                    }
-                    var root = twitchHideRoot(el, area);
-                    if (!twitchSafeToHide(root, 70, TWITCH_PROTECTED)) {
-                        root = el;
-                    }
-                    // Bouton en deux morceaux (le texte + la flèche du
-                    // menu) : on masque les deux ensemble.
-                    var group = root.parentElement;
-                    if (
-                        group &&
-                        group !== area &&
-                        group.children.length <= 3 &&
-                        twitchSafeToHide(group, 70, TWITCH_PROTECTED)
-                    ) {
-                        var groupRoot = twitchHideRoot(group, area);
-                        root = twitchSafeToHide(groupRoot, 70, TWITCH_PROTECTED) ? groupRoot : group;
-                    }
-                    if (!twitchSafeToHide(root, 70, TWITCH_PROTECTED)) {
-                        return;
-                    }
-                    tagTwitchHidden(root, 'subs');
-                }
-            );
+                );
+            }
         }
 
-        if (pageConfig.hideTwitchPromo) {
+        if (pageConfig.hideTwitchPromo && !isChannelSubTabPath()) {
             // Le bandeau est posé avant que la section « Concernant »
             // ne se charge : le bloc choisi pouvait alors être celui qui
             // allait la recevoir, d'où le grand fond noir. On revérifie
@@ -18070,7 +18142,7 @@ function showAddProxyForm() {
 
     var twitchRootFiberFallbackLastAt = 0;
 
-    function findTwitchPlayerParts() {
+    function findTwitchPlayerParts(skipRootFallback) {
         // Chemin court : remonte d'abord depuis le DOM du lecteur vidéo
         // (~100 à ~1 000 nœuds au lieu de parcourir les 300 000 nœuds de #root).
         var playerEl = null;
@@ -18108,11 +18180,14 @@ function showAddProxyForm() {
             }
         } catch (e) {}
 
-        // Hors page de chaîne ou de VOD (ex: Accueil, Parcourir), ou lorsqu'aucun
-        // lecteur vidéo n'est monté dans le DOM, ne JAMAIS parcourir les ~200 000+
-        // nœuds Fiber de #root sur le thread principal.
+        if (skipRootFallback || isOfflineChannelPage()) {
+            return partialLocalParts;
+        }
+        // Hors page de chaîne live ou de VOD (/videos/<id>), sur les onglets secondaires
+        // (/<chaîne>/videos, /clips, /about, /schedule), ou lorsqu'aucun lecteur vidéo
+        // n'est monté dans le DOM, ne JAMAIS parcourir les ~200 000+ nœuds Fiber de #root.
         var onChannelOrVod = Boolean(
-            (typeof getTestChannel === 'function' && getTestChannel()) ||
+            ((typeof getTestChannel === 'function' && getTestChannel()) && !isChannelSubTabPath()) ||
             (typeof getCurrentVodRouteId === 'function' && getCurrentVodRouteId())
         );
         if (!onChannelOrVod) {
@@ -41232,7 +41307,7 @@ dashboardButton.style.visibility = 'hidden';
             }
             // Demande de jeton : c'est la page qui l'envoie, elle seule
             // a les en-têtes de la session Twitch.
-            function __sp_gql(body){
+            function __sp_gql(body, opts){
                 return new Promise(function(resolve, reject){
                     if (!__tp_bc) {
                         reject(new Error("canal indisponible"));
@@ -41242,7 +41317,7 @@ dashboardButton.style.visibility = 'hidden';
                     var timer = setTimeout(function(){
                         delete __sp_gqlWait[id];
                         reject(new Error("pas de réponse de la page"));
-                    }, 8000);
+                    }, (opts && opts.timeoutMs) || 8000);
                     __sp_gqlWait[id] = function(data){
                         clearTimeout(timer);
                         if (data.error) {
@@ -41251,7 +41326,12 @@ dashboardButton.style.visibility = 'hidden';
                             resolve(data);
                         }
                     };
-                    __sp_post({ type: "spGql", id: id, body: JSON.stringify(body) });
+                    __sp_post({
+                        type: "spGql",
+                        id: id,
+                        body: JSON.stringify(body),
+                        vaftSession: Boolean(opts && opts.vaftSession)
+                    });
                 });
             }
             // Le rendu du secours le plus proche de celui qu'on regarde
@@ -43151,12 +43231,23 @@ dashboardButton.style.visibility = 'hidden';
                         toAppend = fresh.slice(0, __vsp_MAX_INGEST);
                         toAppend.forEach(w.markSeen);
                     }
+                    function __vsp_mapLineKey(mapLine){
+                        if (!mapLine) return null;
+                        var uriStart = mapLine.indexOf('URI="');
+                        if (uriStart < 0) return mapLine.trim();
+                        var valStart = uriStart + 5;
+                        var uriEnd = mapLine.indexOf('"', valStart);
+                        if (uriEnd <= valStart) return mapLine.trim();
+                        var uri = mapLine.substring(valStart, uriEnd);
+                        var tail = mapLine.substring(uriEnd + 1).trim();
+                        return __vsp_segUriKey(uri) + "|" + tail;
+                    }
                     var firstNew = toAppend[0];
                     var seamlessContinuation = Boolean(
                         sourceChanged &&
                         lastWinTail &&
                         uriAnchoredToTail &&
-                        firstNew.mapLine === lastWinTail.mapLine &&
+                        __vsp_mapLineKey(firstNew.mapLine) === __vsp_mapLineKey(lastWinTail.mapLine) &&
                         firstNew.keyLine === lastWinTail.keyLine &&
                         (!opts.primaryCodec || !opts.shadowCodec || opts.primaryCodec === opts.shadowCodec) &&
                         (!opts.primaryContainer || !opts.shadowContainer || opts.primaryContainer === opts.shadowContainer)
@@ -43296,6 +43387,52 @@ dashboardButton.style.visibility = 'hidden';
                 };
                 return w;
             }
+            function __vsp_primaryReturnState(w, tailSegments){
+                var nonAd = [];
+                for (var i = 0; i < tailSegments.length; i++) {
+                    if (tailSegments[i].classification !== "ad") nonAd.push(tailSegments[i]);
+                }
+                if (!nonAd.length) return { hasFresh: false, tailUriMatched: false };
+                var lastWinTail = w.items.length ? w.items[w.items.length - 1] : null;
+                var lastWinUriKey = lastWinTail ? __vsp_segUriKey(lastWinTail.uri) : null;
+                var lastSeenUriIdx = -1;
+                for (var j = 0; j < nonAd.length; j++) {
+                    if (w.seenUriSet[__vsp_segUriKey(nonAd[j].uri)]) {
+                        lastSeenUriIdx = j;
+                    }
+                }
+                var tailUriMatched = Boolean(
+                    lastSeenUriIdx >= 0 &&
+                    lastWinUriKey &&
+                    __vsp_segUriKey(nonAd[lastSeenUriIdx].uri) === lastWinUriKey
+                );
+                var prevLastEndMs = w.lastServedEndMs;
+                var hasFresh = false;
+                if (lastSeenUriIdx >= 0) {
+                    for (var u = lastSeenUriIdx + 1; u < nonAd.length; u++) {
+                        var su = nonAd[u];
+                        if (w.seenUriSet[__vsp_segUriKey(su.uri)]) continue;
+                        if (prevLastEndMs !== null && su.pdtMs !== null) {
+                            var tolU = Math.max(450, Math.round(Math.max(1000, Math.round(su.durationSec * 1000)) * 0.45));
+                            if (su.pdtMs < prevLastEndMs - tolU) continue;
+                        }
+                        hasFresh = true;
+                        break;
+                    }
+                } else {
+                    for (var p = 0; p < nonAd.length; p++) {
+                        var sp = nonAd[p];
+                        if (w.isAlreadySeen(sp)) continue;
+                        if (prevLastEndMs !== null && sp.pdtMs !== null) {
+                            var tolP = Math.max(450, Math.round(Math.max(1000, Math.round(sp.durationSec * 1000)) * 0.45));
+                            if (sp.pdtMs < prevLastEndMs - tolP) continue;
+                        }
+                        hasFresh = true;
+                        break;
+                    }
+                }
+                return { hasFresh: hasFresh, tailUriMatched: tailUriMatched && hasFresh };
+            }
             function __vsp_decide(opts){
                 var w = opts.window;
                 var primary = opts.primaryParsed;
@@ -43308,7 +43445,7 @@ dashboardButton.style.visibility = 'hidden';
                 }
                 var isInitial = opts.isInitialPlaylist;
                 var primaryHasAd = isInitial
-                    ? (primary.verdict === "full-ad" || primary.verdict === "partial-ad" || primary.hasPrefetchAd)
+                    ? (primary.verdict === "full-ad" || primary.hasPrefetchAd || (primary.verdict === "partial-ad" && primary.hasActiveAdAtLiveEdge))
                     : primary.hasActiveAdAtLiveEdge;
                 var primaryCleanAtEdge = !primaryHasAd && (primary.verdict === "clean" || primary.verdict === "partial-ad");
                 var onShadow = Boolean(w.activeSourceId && w.activeSourceId.indexOf("shadow@") === 0);
@@ -43385,6 +43522,28 @@ dashboardButton.style.visibility = 'hidden';
                 var spliceEvent = null;
                 var ingestRes;
 
+                var holdCooldownForReturn = false;
+                if (primaryCleanAtEdge && onShadow && cleanShadow) {
+                    if (w.consecutiveCleanPrimary < __vsp_CLEAN_STREAK_RETURN) {
+                        holdCooldownForReturn = true;
+                    } else if (w.consecutiveCleanPrimary < 8) {
+                        var checkTail = primary.verdict === "clean" ? primary : primary.cleanTailOnly();
+                        var retState = __vsp_primaryReturnState(w, checkTail.segments);
+                        var shH = (opts.shadowMeta && opts.shadowMeta.height) || 0;
+                        var prH = (opts.primaryMeta && opts.primaryMeta.height) || 0;
+                        var sameOrHigherQ = !prH || !shH || shH >= prH;
+                        if (!retState.hasFresh) {
+                            // Le flux principal est encore en retard de 1-2 s sur l'ombre : on évite
+                            // un trou de 0 segment qui viderait le tampon d'Amazon IVS.
+                            holdCooldownForReturn = true;
+                        } else if (!retState.tailUriMatched && sameOrHigherQ && w.consecutiveCleanPrimary < 7) {
+                            // Attendre 1-4 polls max que primary retrouve l'URI de queue pour sortir
+                            // sans #EXT-X-DISCONTINUITY (seamless comme à l'entrée).
+                            holdCooldownForReturn = true;
+                        }
+                    }
+                }
+
                 if (primaryHasAd && cleanShadow) {
                     sourceUsed = "shadow";
                     w.noteHoldPass(false);
@@ -43421,7 +43580,7 @@ dashboardButton.style.visibility = 'hidden';
                         shadowContainer: shadowContainer
                     });
                     spliceEvent = ingestRes.spliceEvent;
-                } else if (primaryCleanAtEdge && onShadow && w.consecutiveCleanPrimary < __vsp_CLEAN_STREAK_RETURN && cleanShadow) {
+                } else if (holdCooldownForReturn) {
                     sourceUsed = "shadow-cooldown";
                     w.noteHoldPass(false);
                     ingestRes = w.ingest({
@@ -43574,6 +43733,33 @@ dashboardButton.style.visibility = 'hidden';
                     return null;
                 });
             }
+            function __vsp_fetchVaftPageToken(login, platform, playerType){
+                var payload = {
+                    operationName: "PlaybackAccessToken",
+                    variables: {
+                        isLive: true,
+                        login: login,
+                        isVod: false,
+                        vodID: "",
+                        playerType: playerType,
+                        platform: platform
+                    },
+                    extensions: {
+                        persistedQuery: {
+                            version: 1,
+                            sha256Hash: __sp_TOKEN_HASH
+                        }
+                    }
+                };
+                return __sp_gql(payload, { vaftSession: true, timeoutMs: __vsp_REQ_TIMEOUT_MS })
+                    .then(function(res){
+                        if (!res || res.status !== 200 || !res.body) return null;
+                        var json = JSON.parse(res.body);
+                        var tok = json && json.data && json.data.streamPlaybackAccessToken;
+                        return (tok && tok.value && tok.signature) ? tok : null;
+                    })
+                    .catch(function(){ return null; });
+            }
             function __vsp_getState(login){
                 var key = String(login || "").trim().toLowerCase();
                 if (!key) return null;
@@ -43709,7 +43895,24 @@ dashboardButton.style.visibility = 'hidden';
                     }
                 }, delayMs);
             }
-            function __vsp_buildShadowMasterUrl(login, cand, tok){
+            function __vsp_buildShadowMasterUrl(login, cand, tok, usherParams){
+                if (usherParams) {
+                    try {
+                        var base = new URL("https://usher.ttvnw.net/api/v2/channel/hls/" + encodeURIComponent(login) + ".m3u8" + usherParams);
+                        base.searchParams.delete("parent_domains");
+                        base.searchParams.set("allow_source", "true");
+                        base.searchParams.set("allow_audio_only", "true");
+                        base.searchParams.set("fast_bread", "true");
+                        base.searchParams.set("multigroup_video", "false");
+                        base.searchParams.set("p", String(Math.floor(Math.random() * 9999999)));
+                        base.searchParams.set("platform", cand.platform);
+                        base.searchParams.set("playlist_include_framerate", "true");
+                        base.searchParams.set("supported_codecs", "avc1");
+                        base.searchParams.set("sig", tok.signature);
+                        base.searchParams.set("token", tok.value);
+                        return base.toString();
+                    } catch(eUsherClone) {}
+                }
                 return "https://usher.ttvnw.net/api/v2/channel/hls/" + encodeURIComponent(login) + ".m3u8" +
                     "?allow_source=true&allow_audio_only=true&fast_bread=true" +
                     "&include_unavailable=true&multigroup_video=false" +
@@ -43743,9 +43946,11 @@ dashboardButton.style.visibility = 'hidden';
                     if (!__vsp_on() || __vsp_channels[st.login] !== st) {
                         return { ok: false, cand: cand, reason: "annulé" };
                     }
-                    var tok = await __vsp_fetchShadowToken(st.login, cand.platform, cand.playerType);
+                    var tok = cand.vaftSession
+                        ? await __vsp_fetchVaftPageToken(st.login, cand.platform, cand.playerType)
+                        : await __vsp_fetchShadowToken(st.login, cand.platform, cand.playerType);
                     if (!tok) return { ok: false, cand: cand, reason: "no-token" };
-                    var masterUrl = __vsp_buildShadowMasterUrl(st.login, cand, tok);
+                    var masterUrl = __vsp_buildShadowMasterUrl(st.login, cand, tok, st.usherParams);
                     var masterTxt = await __vsp_fetchText(masterUrl, __vsp_REQ_TIMEOUT_MS);
                     if (!masterTxt || masterTxt.indexOf("#EXT-X-STREAM-INF:") < 0) {
                         return { ok: false, cand: cand, reason: "usher-err" };
@@ -43895,6 +44100,22 @@ dashboardButton.style.visibility = 'hidden';
                     __vsp_applyShadowHit(st, sdRace.hit, false);
                     return true;
                 }
+                // Palier 3 (secours VAFT via la page) : si toutes les sources anonymes ont pris une pub,
+                // utilise la session navigateur officielle (Client-Integrity / Client-Version / paramètres
+                // Usher natifs) exactement comme le userscript VAFT sur popout → embed → autoplay.
+                var vaftCands = [
+                    { platform: "web",     playerType: "popout",   label: "vaft/popout",   vaftSession: true },
+                    { platform: "web",     playerType: "embed",    label: "vaft/embed",    vaftSession: true },
+                    { platform: "android", playerType: "autoplay", label: "vaft/autoplay", vaftSession: true }
+                ];
+                for (var vi = 0; vi < vaftCands.length; vi++) {
+                    if (!__vsp_on() || __vsp_channels[st.login] !== st) return false;
+                    var vRes = await __vsp_probeShadowCandidate(st, vaftCands[vi], wantedH);
+                    if (vRes && vRes.ok) {
+                        __vsp_applyShadowHit(st, vRes, false);
+                        return true;
+                    }
+                }
                 return false;
             }
             function __vsp_warmShadowAsync(st, force){
@@ -43980,6 +44201,12 @@ dashboardButton.style.visibility = 'hidden';
                 __vsp_activeChannel = login;
                 var ext = __vsp_filterMasterAndExtract(masterUrl, masterText);
                 var st = __vsp_getState(login);
+                try {
+                    var mParsedU = new URL(masterUrl);
+                    if (mParsedU && mParsedU.search) {
+                        st.usherParams = mParsedU.search;
+                    }
+                } catch(eUp) {}
                 if (st.closeTimer) { clearTimeout(st.closeTimer); st.closeTimer = null; }
                 st.window.reset();
                 st.inAdBreak = false;
@@ -44033,9 +44260,10 @@ dashboardButton.style.visibility = 'hidden';
                 if (parsed.verdict === "master" || parsed.verdict === "empty") {
                     return { handled: true, text: text };
                 }
-                var isInitial = !st.window.hasSeenContent;
+                var recentlyEndedClassicAd = Boolean(info && info.lastEndAt > 0 && (Date.now() - info.lastEndAt) < 45000);
+                var isInitial = !st.window.hasSeenContent && !recentlyEndedClassicAd;
                 var hasAd = isInitial
-                    ? (parsed.verdict === "full-ad" || parsed.verdict === "partial-ad" || parsed.hasPrefetchAd)
+                    ? (parsed.verdict === "full-ad" || parsed.hasPrefetchAd || (parsed.verdict === "partial-ad" && parsed.hasActiveAdAtLiveEdge))
                     : parsed.hasActiveAdAtLiveEdge;
                 if (hasAd) {
                     var now = Date.now();
@@ -44066,6 +44294,19 @@ dashboardButton.style.visibility = 'hidden';
                         ]);
                     } else {
                         __vsp_scheduleRefresh(st);
+                    }
+                } else if (
+                    st.window.activeSourceId &&
+                    st.window.activeSourceId.indexOf("shadow@") === 0 &&
+                    st.shadowVariantUrl
+                ) {
+                    var nowCd = Date.now();
+                    var cdEndMs = st.window.lastServedEndMs;
+                    var cdShSegs = st.shadowParsed && st.shadowParsed.segments;
+                    var cdShLastPdt = (cdShSegs && cdShSegs.length) ? cdShSegs[cdShSegs.length - 1].pdtMs : null;
+                    var cdShLags = Boolean(cdEndMs !== null && cdShLastPdt !== null && cdShLastPdt < cdEndMs - 500);
+                    if ((nowCd - st.shadowFetchedAt) >= __vsp_STALE_ON_AD_MS || (cdShLags && (nowCd - st.shadowFetchedAt) >= 200)) {
+                        await __vsp_refreshShadowNow(st);
                     }
                 }
                 var res = __vsp_decide({
@@ -45764,16 +46005,16 @@ dashboardButton.style.visibility = 'hidden';
         });
     }
 
-    // Proxys coupés (aligné sur ExoPlayerService.kt d'XtraPlus) :
+    // Proxys coupés (aligné sur le userscript VAFT : ForceAccessTokenPlayerType = 'popout') :
     // - les jetons de la petite fenêtre picture-by-picture au-dessus du tchat sont annulés ;
-    // - en mode Swap+, le jeton principal "site" est demandé en "embed" (repli auto sur "site") ;
-    // - en mode Swap normal, le jeton principal "site" est demandé en "popout" (moins de pubs
-    //   que "site" tout en gardant le 2K/4K HEVC natif, avec repli auto sur "site" si refusé).
+    // - en mode Swap+ comme en Swap normal, le jeton principal "site" est demandé en "popout"
+    //   (évite les pubs de début 15 s forcées par "embed" tout en gardant le 1080p/2K/4K natif,
+    //   avec repli auto sur "site" si refusé).
     function spRewriteTokenBody(body, metaOut) {
         if (body.indexOf('PlaybackAccessToken') < 0) {
             return body;
         }
-        var targetPrimaryType = swapPlusOn() ? 'embed' : (classicSwapOn() ? 'popout' : null);
+        var targetPrimaryType = (swapPlusOn() || classicSwapOn()) ? 'popout' : null;
         if (!targetPrimaryType && body.indexOf('picture-by-picture') < 0) {
             return body;
         }
@@ -47290,18 +47531,21 @@ dashboardButton.style.visibility = 'hidden';
     }
 
     function spAnswerGql(data) {
-        var anonHeaders = typeof spBuildAutoplayGqlHeaders === 'function'
-            ? spBuildAutoplayGqlHeaders(false)
-            : {
-                'Client-ID': SP_CLIENT_ID,
-                'X-Device-Id': 'anon' + Math.random().toString(36).slice(2, 18) + Math.random().toString(36).slice(2, 18),
-                'Content-Type': 'application/json'
-            };
+        var useVaftSession = Boolean(data && data.vaftSession && typeof spBuildAuthenticatedFallbackGqlHeaders === 'function');
+        var reqHeaders = useVaftSession
+            ? spBuildAuthenticatedFallbackGqlHeaders()
+            : (typeof spBuildAutoplayGqlHeaders === 'function'
+                ? spBuildAutoplayGqlHeaders(false)
+                : {
+                    'Client-ID': SP_CLIENT_ID,
+                    'X-Device-Id': 'anon' + Math.random().toString(36).slice(2, 18) + Math.random().toString(36).slice(2, 18),
+                    'Content-Type': 'application/json'
+                });
         spNativeFetch('https://gql.twitch.tv/gql', {
             method: 'POST',
-            credentials: 'omit',
+            credentials: useVaftSession ? 'same-origin' : 'omit',
             body: data.body,
-            headers: anonHeaders
+            headers: reqHeaders
         })
             .then(function (response) {
                 return response.text().then(function (text) {
@@ -48557,11 +48801,36 @@ dashboardButton.style.visibility = 'hidden';
                             if (settled || pendingCount > 0) return;
                             if (bestClean) {
                                 finishWith(bestClean);
+                            } else if (bestTainted && spHeaders && spHeaders.Authorization) {
+                                // Secours façon VAFT officiel : uniquement si la chaîne est bien en live
+                                // (au moins un flux anonyme trouvé mais avec pub — jamais sur une chaîne 404 hors ligne).
+                                // Sonde popout → embed → autoplay avec les en-têtes complets de la session navigateur.
+                                var vaftFallbackIndices = [4, 2, 0];
+                                (function tryVaftAuth(pos) {
+                                    if (settled) return;
+                                    if (pos >= vaftFallbackIndices.length) {
+                                        if (bestTainted) {
+                                            bestTainted.stripAdsFallback = true;
+                                            finishWith(bestTainted);
+                                        } else {
+                                            finishWith(null);
+                                        }
+                                        return;
+                                    }
+                                    spProbeSwapCandidate(ch, vaftFallbackIndices[pos], true, true, false)
+                                        .then(function (authEntry) {
+                                            if (settled) return;
+                                            if (authEntry && !authEntry.hasAds) {
+                                                finishWith(authEntry);
+                                            } else {
+                                                tryVaftAuth(pos + 1);
+                                            }
+                                        })
+                                        .catch(function () { tryVaftAuth(pos + 1); });
+                                })(0);
                             } else if (bestTainted) {
                                 bestTainted.stripAdsFallback = true;
                                 finishWith(bestTainted);
-                            } else if (spHeaders && spHeaders.Authorization) {
-                                spProbeSwapCandidate(ch, 0, false, true, false).then(finishWith, function () { finishWith(null); });
                             } else {
                                 finishWith(null);
                             }
@@ -48586,6 +48855,11 @@ dashboardButton.style.visibility = 'hidden';
                 if (spAutoplayPending[ch] === p) {
                     delete spAutoplayPending[ch];
                 }
+                if (res) {
+                    delete spAutoplayMissCooldown[ch];
+                } else if (!forceFresh && !(spAd && spAd.active)) {
+                    spAutoplayMissCooldown[ch] = Date.now() + 45000;
+                }
                 return res;
             });
         if (startIdx === 0 && !forceFresh) {
@@ -48594,14 +48868,26 @@ dashboardButton.style.visibility = 'hidden';
         return p;
     }
 
+    var spAutoplayMissCooldown = Object.create(null);
+
     function spWarmAutoplayForChannel(channel) {
         if (scriptIsOff() || isDashboardOnlyTab || !channel || !vaftPlaybackOn()) {
             return;
         }
+        if (
+            (typeof isChannelSubTabPath === 'function' && isChannelSubTabPath()) ||
+            (typeof isOfflineChannelPage === 'function' && isOfflineChannelPage())
+        ) {
+            return;
+        }
         var ch = String(channel).trim().toLowerCase();
         if (!ch) return;
+        var nowWarm = Date.now();
+        if (spAutoplayMissCooldown[ch] && nowWarm < spAutoplayMissCooldown[ch]) {
+            return;
+        }
         var cached = spAutoplayCache[ch];
-        if (cached && (Date.now() - cached.fetchedAt) < (SP_AUTOPLAY_CACHE_TTL_MS - 90000)) {
+        if (cached && (nowWarm - cached.fetchedAt) < (SP_AUTOPLAY_CACHE_TTL_MS - 90000)) {
             return;
         }
         spFetchAutoplayStreamInfo(ch, false);
@@ -62597,19 +62883,30 @@ dashboardButton.style.visibility = 'hidden';
     }
 
     function stopSidebarAdFreeStream() {
+        var hadHls = false;
         if (bttvSidebarHls) {
+            hadHls = true;
             try { bttvSidebarHls.destroy(); } catch (e) {}
             bttvSidebarHls = null;
         }
         if (bttvSidebarCard) {
             var vid = bttvSidebarCard.querySelector('video');
             if (vid) {
-                vid.style.opacity = '0';
-                try {
-                    vid.pause();
-                    vid.removeAttribute('src');
-                    vid.load();
-                } catch (e) {}
+                if (vid.style.opacity !== '0') {
+                    vid.style.opacity = '0';
+                }
+                var hasMedia = hadHls ||
+                    vid.hasAttribute('src') ||
+                    Boolean(vid.currentSrc) ||
+                    !vid.paused ||
+                    vid.readyState > 0;
+                if (hasMedia) {
+                    try {
+                        vid.pause();
+                        vid.removeAttribute('src');
+                        vid.load();
+                    } catch (e) {}
+                }
             }
         }
     }
@@ -62830,6 +63127,10 @@ dashboardButton.style.visibility = 'hidden';
     }
 
     function hideSidebarLivePreview() {
+        var cardVisible = Boolean(bttvSidebarCard && bttvSidebarCard.style.display !== 'none');
+        if (!bttvSidebarHoverLogin && !bttvSidebarIframeTimer && !bttvSidebarHls && !cardVisible) {
+            return;
+        }
         bttvSidebarHoverSeq++;
         bttvSidebarHoverLogin = '';
         if (bttvSidebarIframeTimer) {
@@ -62837,7 +63138,7 @@ dashboardButton.style.visibility = 'hidden';
             bttvSidebarIframeTimer = null;
         }
         stopSidebarAdFreeStream();
-        if (bttvSidebarCard && bttvSidebarCard.style.display !== 'none') {
+        if (cardVisible && bttvSidebarCard) {
             bttvSidebarCard.style.display = 'none';
         }
     }
@@ -63914,7 +64215,9 @@ dashboardButton.style.visibility = 'hidden';
                     }
                 }
             }
-            hideSidebarLivePreview();
+            if (bttvSidebarHoverLogin || bttvSidebarIframeTimer || bttvSidebarHls || (bttvSidebarCard && bttvSidebarCard.style.display !== 'none')) {
+                hideSidebarLivePreview();
+            }
         }, true);
 
         var clearFloatingHoverCards = function () {
@@ -66657,22 +66960,21 @@ dashboardButton.style.visibility = 'hidden';
         }
 
         var joined = linkSelectors.join(', ');
+        // Règles anti-flash légères uniquement sur les cartes feuilles :
+        // ne JAMAIS utiliser de :has() imbriqués sur .tw-tower / ScTower / article
+        // (sur Firefox, le survol d'une miniature animée dans /<chaîne>/videos force
+        // le recalcul O(N²) de toute la grille et fige l'onglet). Le masquage des
+        // cellules de grille et le plafonnement de largeur sont déjà gérés en O(1)
+        // par sweepBlockedCategories() via .tp9-blocked-category-hidden et
+        // .tp9-row-capped-cards / .tp9-grid-capped-cards.
         bttvBlockedCatStyleEl.textContent =
-            'body.tp9-hide-categories .tw-tower > div:not(:has(.tw-tower)):not(:has(.video-player)):has(' + joined + '),' +
-            'body.tp9-hide-categories [class*="ScTower"] > div:not(:has([class*="ScTower"])):not(:has(.video-player)):has(' + joined + '),' +
-            'body.tp9-hide-categories .shelf-card__impression-wrapper:not(:has(.video-player)):has(' + joined + '),' +
-            'body.tp9-hide-categories [data-test-selector="shelf-card-selector"]:not(:has(.video-player)):has(' + joined + '),' +
             'body.tp9-hide-categories [data-a-target="search-result-live-channel"]:has(' + joined + '),' +
             'body.tp9-hide-categories [data-a-target="search-result-category"]:has(' + joined + '),' +
-            'body.tp9-hide-categories [class*="box-art-card"]:not(:has(.video-player)):has(' + joined + '),' +
-            'body.tp9-hide-categories [data-a-target*="box-art-card"]:not(:has(.video-player)):has(' + joined + '),' +
-            'body.tp9-hide-categories article:not(:has(article)):not(:has(.video-player)):has(' + joined + ') {' +
+            'body.tp9-hide-categories .shelf-card__impression-wrapper:has(' + joined + '),' +
+            'body.tp9-hide-categories [data-test-selector="shelf-card-selector"]:has(' + joined + '),' +
+            'body.tp9-hide-categories [class*="box-art-card"]:has(' + joined + '),' +
+            'body.tp9-hide-categories [data-a-target*="box-art-card"]:has(' + joined + ') {' +
                 'display: none !important;' +
-            '}' +
-            'body.tp9-hide-categories .tw-tower:not(:has(.tw-tower)):not(:has(h2)):not(:has(h3)):not(:has([role="heading"])):has(> div:not(:has(.video-player)):has(' + joined + ')) > div:not(.tw-tower__placeholder):not([class*="ScTowerPlaceholder"]),' +
-            'body.tp9-hide-categories [class*="ScTower"]:not(:has([class*="ScTower"])):not(:has(h2)):not(:has(h3)):not(:has([role="heading"])):has(> div:not(:has(.video-player)):has(' + joined + ')) > div:not(.tw-tower__placeholder):not([class*="ScTowerPlaceholder"]) {' +
-                'flex-grow: 0 !important;' +
-                'max-width: var(--tp9-card-slot-w, 380px) !important;' +
             '}';
     }
 
@@ -67231,26 +67533,43 @@ dashboardButton.style.visibility = 'hidden';
     function syncMainShelvesAndCardRowWidths(mainEl) {
         if (!mainEl || !mainEl.querySelectorAll) return;
 
+        var onChannelSubTab = typeof isChannelSubTabPath === 'function' && isChannelSubTabPath();
+
         // A. Réévalue les étagères précédemment masquées : si une carte visible non bloquée y est apparue, on la réaffiche
-        var prevShelves = mainEl.querySelectorAll('.tp9-blocked-shelf-hidden');
-        for (var ps = 0; ps < prevShelves.length; ps++) {
-            prevShelves[ps].classList.remove('tp9-blocked-shelf-hidden');
+        if (bttvHadBlockedCatMarks) {
+            var prevShelves = mainEl.querySelectorAll('.tp9-blocked-shelf-hidden');
+            for (var ps = 0; ps < prevShelves.length; ps++) {
+                prevShelves[ps].classList.remove('tp9-blocked-shelf-hidden');
+            }
+        }
+
+        var hiddenCards = mainEl.querySelectorAll('.tp9-blocked-category-hidden');
+        if (onChannelSubTab && hiddenCards.length === 0) {
+            if (bttvHadBlockedCatMarks) {
+                var prevCappedSub = mainEl.querySelectorAll('.tp9-row-capped-cards, .tp9-grid-capped-cards');
+                for (var prs = 0; prs < prevCappedSub.length; prs++) {
+                    clearRowCardCapStyle(prevCappedSub[prs]);
+                }
+            }
+            return;
         }
 
         // B. Détecte les étagères thématiques dédiées à une catégorie masquée (ex: « GTA6 » + « Afficher tout > »)
-        var shelfHeadings = mainEl.querySelectorAll('h2, h3');
-        for (var sh = 0; sh < shelfHeadings.length; sh++) {
-            var hd = shelfHeadings[sh];
-            if (!hd || (hd.closest && hd.closest('article, [class*="preview-card"], [data-a-target*="preview-card"], .tp9-blocked-category-hidden, .tp9-blocked-shelf-hidden'))) {
-                continue;
-            }
-            var hdLink = hd.querySelector ? hd.querySelector('a[href*="/directory/category/"], a[href*="/directory/game/"]') : null;
-            var hdSlug = hdLink ? extractCategorySlugFromHref(hdLink.getAttribute('href') || '') : '';
-            var hdCleanTxt = (hd.textContent || '').replace(/\b(afficher\s+tout|voir\s+tout|show\s+all|see\s+all)\b/gi, '').trim();
-            if (isCategoryBlocked(hdCleanTxt, hdSlug)) {
-                // Masque aussi les cartes éventuellement rattachées à cette étagère dédiée si elles n'avaient pas encore de lien catégorie
-                if (!containerHasVisibleCategoryCards(hd.parentElement || hd)) {
-                    hideEmptyCategoryShelf(hd, mainEl);
+        if (!onChannelSubTab) {
+            var shelfHeadings = mainEl.querySelectorAll('h2, h3');
+            for (var sh = 0; sh < shelfHeadings.length; sh++) {
+                var hd = shelfHeadings[sh];
+                if (!hd || (hd.closest && hd.closest('article, [class*="preview-card"], [data-a-target*="preview-card"], .tp9-blocked-category-hidden, .tp9-blocked-shelf-hidden'))) {
+                    continue;
+                }
+                var hdLink = hd.querySelector ? hd.querySelector('a[href*="/directory/category/"], a[href*="/directory/game/"]') : null;
+                var hdSlug = hdLink ? extractCategorySlugFromHref(hdLink.getAttribute('href') || '') : '';
+                var hdCleanTxt = (hd.textContent || '').replace(/\b(afficher\s+tout|voir\s+tout|show\s+all|see\s+all)\b/gi, '').trim();
+                if (isCategoryBlocked(hdCleanTxt, hdSlug)) {
+                    // Masque aussi les cartes éventuellement rattachées à cette étagère dédiée si elles n'avaient pas encore de lien catégorie
+                    if (!containerHasVisibleCategoryCards(hd.parentElement || hd)) {
+                        hideEmptyCategoryShelf(hd, mainEl);
+                    }
                 }
             }
         }
@@ -67258,7 +67577,6 @@ dashboardButton.style.visibility = 'hidden';
         // C. Inspecte chaque rangée contenant des cartes masquées :
         //    - 0 carte visible restante -> masque toute l'étagère (titre + « Afficher tout > »)
         //    - >= 1 carte visible restante -> plafonne la largeur (flex-grow: 0) à sa taille normale d'origine (1/N)
-        var hiddenCards = mainEl.querySelectorAll('.tp9-blocked-category-hidden');
         var affectedRows = new Set();
         for (var hc = 0; hc < hiddenCards.length; hc++) {
             var hCard = hiddenCards[hc];
@@ -67428,6 +67746,9 @@ dashboardButton.style.visibility = 'hidden';
 
         // D. Filet de sécurité final contre toute barre « Afficher tout > » / « Afficher plus » orpheline
         //    (par ex. restée juste sous une étagère masquée ou pointant vers une catégorie bloquée)
+        if (onChannelSubTab) {
+            return;
+        }
         var actionLinksAndBtns = mainEl.querySelectorAll('a[href], button');
         for (var al = 0; al < actionLinksAndBtns.length; al++) {
             var actEl = actionLinksAndBtns[al];
@@ -67911,12 +68232,12 @@ dashboardButton.style.visibility = 'hidden';
         setInterval(sansProxyBufferTick, 600);
 
         var observer = new MutationObserver(function (records) {
-            // Un message de tchat ne déplace ni le bouton ni les éléments globaux d'UI.
-            if (mutationsOnlyInChat(records)) {
+            // Un message de tchat ou une miniature VOD animée au survol ne déplace ni le bouton ni les éléments globaux d'UI.
+            if (mutationsOnlyInChat(records) || (typeof mutationsOnlyInThumbnailPreview === 'function' && mutationsOnlyInThumbnailPreview(records))) {
                 return;
             }
             if (!document.hidden) {
-                scheduleTwitchUIScan();
+                scheduleTwitchUIScan(records);
                 throttledPositionPlayerUI();
             }
         });

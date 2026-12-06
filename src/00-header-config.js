@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Twitch Guard
 // @namespace    twitch-guard
-// @version      1.16.2
+// @version      1.16.4
 // @author       razeNFR
 // @description  Twitch Guard : bloque les pubs Twitch (Adblock Swap+/Swap/VOD & Proxys), débloque les VOD sub-only, récupère l'audio DMCA, retour arrière live (DVR), émotes BTTV/7TV/FFZ et dashboard de statistiques
 // @match        https://www.twitch.tv/*
@@ -14,6 +14,11 @@
 // ==/UserScript==
 
 // ==Changelog==
+// 1.16.4
+// - Correctif des pubs de début (preroll) et chargements en boucle sur Swap+ / Swap normal (aligné sur VAFT) : le flux principal en Swap+ utilise désormais « popout » au lieu d'« embed » (évite les pubs de début de 15 s déclenchées par embed), ajout d'un palier de secours façon VAFT officiel (via la page avec les en-têtes de session et les paramètres Usher natifs de Twitch) lorsque toutes les sources anonymes reçoivent une pub, et suppression du redéclenchement de Swap+ juste après une pub gérée par le Swap normal (fini le chargement en boucle de 20 s) || Fixed preroll ads and post-preroll buffering loops on Swap+ / Classic Swap (aligned with VAFT): Swap+ primary stream now uses "popout" instead of "embed" (avoiding forced 15s embed prerolls), added a VAFT-style browser-session backup tier (routed via the page with official session headers and native Twitch Usher params) whenever all anonymous sources hit ads, and prevented Swap+ from falsely re-triggering right after Classic Swap finishes a preroll (eliminating 20s buffering loops)
+// - Correctif du freeze et crash d'onglet sous Firefox sur les chaînes hors ligne et les listes de VOD (/<chaîne>/videos) : coupe la boucle de refus/relance de « Stopper l'autoplay des chaînes hors ligne », stoppe la rafale de requêtes 404 du préchauffage sur les chaînes hors ligne (cooldown 45 s + arrêt hors live), protège explicitement le bouton bouclier contre « Masquer les boutons S'abonner / Bits », coupe la réinitialisation en boucle (`video.load()`) du lecteur caché d'aperçu barre latérale quand il est déjà fermé, supprime les sélecteurs CSS :has() imbriqués sur les grilles de cartes et évite le parcours géant Fiber #root hors page live || Fixed Firefox tab freezes and crashes on offline channel pages and VOD lists (/<channel>/videos): breaks tight play/reject retry loops in "Stop offline channel autoplay", stops endless 404 pre-warming request storms on offline channels (45s miss cooldown + skip when offline), explicitly protects the shield button from "Hide Subscribe / Bits buttons", stops the hidden sidebar live-preview `<video>` from calling `video.load()` on every page `mouseover` while already closed, removes nested :has() CSS selectors on card grids, and skips #root Fiber fallback traversals on offline channels and /videos, /clips, /about, and /schedule sub-tabs
+// 1.16.3
+// - Sortie de pub Swap+ ultra-fluide (fini le freeze + petit retour en arrière après les midrolls) : maintient le rafraîchissement rapide de l'ombre pendant la phase de retour, attend que le flux principal ait réellement rattrapé la queue de l'ombre (évite les trous de 2 s et les balises #EXT-X-DISCONTINUITY qui faisaient vider le tampon à Amazon IVS) et normalise la comparaison URI des balises #EXT-X-MAP (fMP4) pour des jointures 100 % seamless entre serveurs CDN || Ultra-smooth Swap+ ad exit (eliminates post-midroll freezes and brief rewinds): keeps fast shadow refreshes active during return cooldown, waits until the primary stream has genuinely caught up to the shadow tail (preventing 2s segment stalls and unnecessary #EXT-X-DISCONTINUITY tags that flushed Amazon IVS's buffer), and normalizes #EXT-X-MAP (fMP4) URI comparison for 100% seamless splices across CDN edges
 // 1.16.2
 // - Nouveau panneau Tchat VOD natif pour le retour arrière DVR (façon XtraPlus) : remplace l'injection IRC qui était ignorée par le dédoublonnage React de Twitch par un panneau Tchat VOD superposé alimenté directement par VideoCommentsByOffsetOrCursor (+ pont IRC local sur les ~10 dernières secondes), avec émotes Twitch + BTTV/7TV/FFZ, badges, couleurs lisibles pour les pseudos sombres, Split Chat, pause au scroll, verrouillage de l'envoi de messages pendant la lecture VOD (avec bouton DIRECT) et retour instantané au tchat live intact au clic sur DIRECT || New native VOD Chat overlay panel for DVR rewind (XtraPlus-style): replaces IRC socket injection (which Twitch's React msg-id deduplication dropped) with a dedicated VOD chat overlay fed directly by VideoCommentsByOffsetOrCursor (+ local IRC bridge for the latest ~10s), featuring Twitch + BTTV/7TV/FFZ emotes, badges, readable colors for dark usernames, Split Chat, scroll pause, disabled live message sending during VOD replay (with quick LIVE button), and instant restore of untouched live chat on LIVE
 // - Correctifs Adblock Swap+ / Swap normal sous Firefox : démarrage rapide du lecteur de secours rétabli (startFragPrefetch & prefetch 1 conservés tout en gardant le verrouillage audio 1.00x sans grésillement sous Firefox) et conservation du blocage de pub sans fuite lors d'un basculement Swap+ → Swap normal (tout en débloquant instantanément le 1440p/4K HEVC) || Adblock Swap+ / Classic Swap fixes on Firefox: restored fast backup player startup (keeping startFragPrefetch & prefetch 1 alongside the Firefox 1.00x anti-crackling audio lock) and preserved leak-free ad blocking when switching from Swap+ to Classic Swap (while still unlocking 1440p/4K HEVC immediately)
@@ -155,7 +160,7 @@
         Math.random().toString(36).substring(2, 9);
 
     // Doit être tenu à jour avec le @version de l'en-tête du script.
-    var CURRENT_VERSION = '1.16.2';
+    var CURRENT_VERSION = '1.16.4';
 
     // Même URL que @updateURL : contient toujours la dernière version
     // publiée. On la relit nous-même (plutôt que de compter sur le

@@ -2361,7 +2361,7 @@
         } catch (e) {}
         if (!found && typeof findTwitchPlayerParts === 'function') {
             try {
-                var globalParts = findTwitchPlayerParts();
+                var globalParts = findTwitchPlayerParts(true);
                 if (globalParts && globalParts.player && typeof globalParts.player.getHTMLVideoElement === 'function') {
                     var pVid = globalParts.player.getHTMLVideoElement();
                     if (!pVid || pVid === video) {
@@ -2710,10 +2710,14 @@
         } finally {
             video.__tp9PausingNow = false;
         }
-        if (video.__tp9CtrlPauseQueued) return;
+        var nowPause = Date.now();
+        if (video.__tp9CtrlPauseQueued || (video.__tp9LastCtrlPauseAt && (nowPause - video.__tp9LastCtrlPauseAt) < 300)) {
+            return;
+        }
         video.__tp9CtrlPauseQueued = true;
         var syncControllerPause = function () {
             video.__tp9CtrlPauseQueued = false;
+            video.__tp9LastCtrlPauseAt = Date.now();
             if (!video.isConnected || !shouldBlockAutoplayForVideo(video)) return;
             video.__tp9AutoplayPaused = true;
             var parts = getPlayerPartsForVideo(video);
